@@ -1,0 +1,759 @@
+#!/usr/bin/python3
+"""brew-safe-upgrade: upgrade everything Homebrew knows about (with --greedy),
+except the apps you have open right now.
+
+Open apps are downloaded ahead of time, put on a waitlist, and updated the
+moment you quit them. You can also force one through (quit, update, reopen)
+with a single key press.
+
+Single file, Python 3 standard library only. Uses /usr/bin/python3 from the
+Xcode Command Line Tools, which Homebrew already needs, so Homebrew upgrades
+never swap the interpreter out from under the running script.
+
+Run `brew-safe-upgrade --help` for flags. If this file is on your PATH you can
+also run it as `brew safe-upgrade`.
+"""
+
+import argparse
+import json
+import os
+import plistlib
+import re
+import select
+import shutil
+import subprocess
+import sys
+import time
+
+try:
+    import termios
+    import tty
+except ImportError:  # not a Unix terminal
+    termios = None
+    tty = None
+
+VERSION = "1.0"
+POLL_SECONDS = 2.0
+QUIT_WAIT_SECONDS = 20
+CONFIG_DIR = os.path.join(
+    os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
+    "brew-safe-upgrade",
+)
+HOLDS_FILE = os.path.join(CONFIG_DIR, "holds")
+KEYS = "123456789bcdefghijklmnoprstuvwxyz"  # 'q' and 'a' are reserved
+
+# ----------------------------------------------------------------- output --
+
+USE_COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+
+
+def _c(code, text):
+    return "\033[%sm%s\033[0m" % (code, text) if USE_COLOR else text
+
+
+def bold(t):
+    return _c("1", t)
+
+
+def dim(t):
+    return _c("2", t)
+
+
+def green(t):
+    return _c("32", t)
+
+
+def yellow(t):
+    return _c("33", t)
+
+
+def red(t):
+    return _c("31", t)
+
+
+def blue(t):
+    return _c("34", t)
+
+
+def say(msg=""):
+    print(msg, flush=True)
+
+
+def header(msg):
+    say(blue("==> ") + bold(msg))
+
+
+# ----------------------------------------------------------------- brew ----
+
+
+def find_brew():
+    for cand in (shutil.which("brew"), "/opt/homebrew/bin/brew", "/usr/local/bin/brew"):
+        if cand and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+BREW = None
+
+
+def brew_env(after_update=True):
+    env = dict(os.environ)
+    env["HOMEBREW_NO_ASK"] = "1"  # we show our own preview; brew's ask mode would ask again
+    env["HOMEBREW_NO_INSTALL_CLEANUP"] = "1"  # keep prefetched downloads for the waitlist
+    env.setdefault("HOMEBREW_DOWNLOAD_CONCURRENCY", "auto")  # default on Homebrew 5+, harmless before
+    if after_update:
+        env["HOMEBREW_NO_AUTO_UPDATE"] = "1"  # we ran `brew update` once already
+    return env
+
+
+def brew_json(args):
+    """Run a brew command that prints JSON. Returns parsed JSON or None."""
+    proc = subprocess.run(
+        [BREW] + args,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        universal_newlines=True,
+        env=brew_env(),
+    )
+    out = proc.stdout.strip()
+    if not out:
+        if proc.returncode != 0:
+            sys.stderr.write(proc.stderr)
+        return None
+    try:
+        return json.loads(out)
+    except ValueError:
+        sys.stderr.write(proc.stderr)
+        return None
+
+
+def brew_run(args, after_update=True):
+    """Run brew attached to the terminal. Returns the exit code."""
+    say(dim("$ brew " + " ".join(args)))
+    try:
+        return subprocess.call([BREW] + args, env=brew_env(after_update))
+    except KeyboardInterrupt:
+        return 130
+
+
+# --------------------------------------------------------------- model -----
+
+
+class Cask(object):
+    def __init__(self, token, installed, current):
+        self.token = token
+        self.installed = installed
+        self.current = current
+        self.name = token
+        self.app_names = []  # e.g. ["Vivaldi.app"]
+        self.app_paths = []  # existing bundles on disk
+        self.bundle_ids = []  # from the installed apps' Info.plist
+        self.quit_ids = []  # bundle ids Homebrew itself would quit on upgrade
+        self.needs_sudo = False
+        self.state = "now"  # now | open | held | terminal | done | failed
+        self.why = ""
+        self.relaunch = False
+        self.gone_polls = 0
+
+    @property
+    def is_latest(self):
+        return self.current == "latest" or self.installed == "latest"
+
+    def label(self):
+        return "%s %s" % (self.name, dim("%s -> %s" % (self.installed, self.current)))
+
+
+def _first(v):
+    if isinstance(v, list):
+        return str(v[-1]) if v else "?"
+    return str(v) if v is not None else "?"
+
+
+def parse_outdated(data):
+    """brew outdated --json=v2 -> (formulae, casks)."""
+    formulae, casks = [], []
+    for f in (data or {}).get("formulae", []):
+        if f.get("pinned"):
+            continue
+        formulae.append(
+            {"name": f.get("name"), "installed": _first(f.get("installed_versions")),
+             "current": _first(f.get("current_version"))}
+        )
+    for c in (data or {}).get("casks", []):
+        casks.append(Cask(c.get("name"), _first(c.get("installed_versions")),
+                          _first(c.get("current_version"))))
+    return formulae, casks
+
+
+def _as_list(v):
+    return v if isinstance(v, list) else [v]
+
+
+def apply_cask_info(cask, info):
+    """Fill app names, quit ids and sudo hint from `brew info --json=v2` data."""
+    names = info.get("name") or []
+    if names:
+        cask.name = names[0]
+    for art in info.get("artifacts") or []:
+        if not isinstance(art, dict):
+            continue
+        for key, val in art.items():
+            if key in ("app", "suite"):
+                src, target = None, None
+                for item in _as_list(val):
+                    if isinstance(item, str) and src is None:
+                        src = item
+                    elif isinstance(item, dict) and item.get("target"):
+                        target = item["target"]
+                if src or target:
+                    cask.app_names.append(target or os.path.basename(src.rstrip("/")))
+            elif key in ("pkg", "installer"):
+                cask.needs_sudo = True
+            elif key == "uninstall":
+                for d in _as_list(val):
+                    if not isinstance(d, dict):
+                        continue
+                    for q in _as_list(d.get("quit") or []):
+                        if isinstance(q, str) and q not in cask.quit_ids:
+                            cask.quit_ids.append(q)
+                    if d.get("pkgutil"):
+                        cask.needs_sudo = True
+
+
+def appdirs():
+    dirs = []
+    m = re.search(r"--appdir[= ]([^\s]+)", os.environ.get("HOMEBREW_CASK_OPTS", ""))
+    if m:
+        dirs.append(os.path.expanduser(m.group(1).strip("'\"")))
+    dirs += ["/Applications", os.path.expanduser("~/Applications")]
+    return dirs
+
+
+def locate_apps(cask):
+    for name in cask.app_names:
+        cands = [os.path.expanduser(name)] if name.startswith(("/", "~")) else \
+            [os.path.join(d, name) for d in appdirs()]
+        for p in cands:
+            if os.path.isdir(p) and p not in cask.app_paths:
+                cask.app_paths.append(p)
+                bid = read_bundle_id(p)
+                if bid and bid not in cask.bundle_ids:
+                    cask.bundle_ids.append(bid)
+                break
+
+
+def read_bundle_id(app_path):
+    try:
+        with open(os.path.join(app_path, "Contents", "Info.plist"), "rb") as fh:
+            return plistlib.load(fh).get("CFBundleIdentifier")
+    except Exception:
+        return None
+
+
+def load_cask_info(casks):
+    if not casks:
+        return
+    tokens = [c.token for c in casks]
+    data = brew_json(["info", "--cask", "--json=v2"] + tokens)
+    infos = {}
+    if data:
+        for i in data.get("casks", []):
+            infos[i.get("token")] = i
+            infos[i.get("full_token")] = i
+    else:  # one bad token makes the batch fail; go one by one
+        for t in tokens:
+            d = brew_json(["info", "--cask", "--json=v2", t])
+            for i in (d or {}).get("casks", []):
+                infos[t] = i
+    for c in casks:
+        info = infos.get(c.token) or infos.get(c.token.split("/")[-1])
+        if info:
+            apply_cask_info(c, info)
+        locate_apps(c)
+
+
+# ------------------------------------------------------- running apps ------
+
+
+class Snapshot(object):
+    """What is running right now: executable paths, bundle ids, parent links."""
+
+    def __init__(self, procs, bundle_ids, bundle_paths, my_pid=None):
+        self.procs = procs  # list of (pid, ppid, path)
+        self.bundle_ids = bundle_ids
+        self.bundle_paths = bundle_paths
+        self.my_pid = my_pid or os.getpid()
+
+    def ancestors(self):
+        parent = dict((pid, (ppid, path)) for pid, ppid, path in self.procs)
+        seen, out, pid = set(), [], self.my_pid
+        while pid in parent and pid not in seen and pid > 1:
+            seen.add(pid)
+            ppid, path = parent[pid]
+            out.append(path)
+            pid = ppid
+        return out
+
+
+def parse_ps(text):
+    procs = []
+    for line in text.splitlines():
+        parts = line.strip().split(None, 2)
+        if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit():
+            procs.append((int(parts[0]), int(parts[1]), parts[2]))
+    return procs
+
+
+def parse_lsappinfo(text):
+    ids = set(re.findall(r'bundleID="([^"]+)"', text))
+    paths = set(re.findall(r'bundle ?path="([^"]+)"', text, re.IGNORECASE))
+    return ids, paths
+
+
+def take_snapshot():
+    def out(cmd):
+        try:
+            return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                  universal_newlines=True, timeout=10).stdout
+        except Exception:
+            return ""
+
+    procs = parse_ps(out(["ps", "-axww", "-o", "pid=,ppid=,comm="]))
+    # argv[0] as a second source, in case comm ever comes back short
+    for pid, ppid, args in parse_ps(out(["ps", "-axww", "-o", "pid=,ppid=,args="])):
+        procs.append((pid, ppid, args))
+    ids, paths = parse_lsappinfo(out(["lsappinfo", "list"]))
+    return Snapshot(procs, ids, paths)
+
+
+def _inside(path, bundle):
+    return path == bundle or path.startswith(bundle.rstrip("/") + "/")
+
+
+def running_reason(cask, snap):
+    """Why this cask counts as open, or None if it is safe to upgrade."""
+    bundles = set(cask.app_paths) | set(os.path.realpath(p) for p in cask.app_paths)
+    for b in bundles:
+        if any(_inside(p, b) for _, _, p in snap.procs) or \
+                any(_inside(p, b) for p in snap.bundle_paths):
+            return "%s is open" % os.path.basename(b)[:-4] if b.endswith(".app") else "in use"
+    for bid in cask.bundle_ids:
+        if bid in snap.bundle_ids:
+            return "%s is open" % cask.name
+    for bid in cask.quit_ids:
+        if bid in snap.bundle_ids:
+            return "%s is running" % bid
+    return None
+
+
+def is_my_terminal(cask, snap):
+    for path in snap.ancestors():
+        for b in cask.app_paths:
+            if _inside(path, b) or _inside(path, os.path.realpath(b)):
+                return True
+    return False
+
+
+def classify(casks, holds, snap):
+    """Set each cask's state: now, open, held or terminal."""
+    wanted = set(h.lower() for h in holds)
+    for c in casks:
+        if c.state in ("done", "failed"):
+            continue
+        if c.token.lower() in wanted or c.token.split("/")[-1].lower() in wanted \
+                or c.name.lower() in wanted:
+            c.state, c.why = "held", "on your hold list"
+            continue
+        reason = running_reason(c, snap)
+        if reason and is_my_terminal(c, snap):
+            c.state, c.why = "terminal", "this is the terminal you're running me in"
+        elif reason:
+            c.state, c.why = "open", reason
+        else:
+            c.state, c.why = "now", ""
+
+
+# --------------------------------------------------------------- holds -----
+
+
+def read_holds():
+    try:
+        with open(HOLDS_FILE) as fh:
+            return [l.split("#")[0].strip() for l in fh if l.split("#")[0].strip()]
+    except IOError:
+        return []
+
+
+def write_holds(items):
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    with open(HOLDS_FILE, "w") as fh:
+        fh.write("# brew-safe-upgrade hold list: one cask token or app name per line.\n")
+        fh.write("# These are downloaded ahead but only updated when you press their key.\n")
+        for i in items:
+            fh.write(i + "\n")
+
+
+def split_names(values):
+    out = []
+    for v in values or []:
+        out += [x for x in re.split(r"[,\s]+", v) if x]
+    return out
+
+
+# ------------------------------------------------------------- touch id ----
+
+
+def touch_id_note(path="/etc/pam.d/sudo_local"):
+    try:
+        with open(path) as fh:
+            text = fh.read()
+    except FileNotFoundError:
+        text = ""
+    except IOError:
+        return None  # can't read it, so don't guess
+    on = any(re.match(r"\s*auth\s+\S+\s+pam_tid\.so", l) for l in text.splitlines())
+    if not on:
+        return ("Tip: Touch ID for sudo is off. To turn it on yourself: "
+                "sudo cp /etc/pam.d/sudo_local.template /etc/pam.d/sudo_local, "
+                "then delete the # in front of the pam_tid.so line.")
+    if os.environ.get("TMUX") and "pam_reattach" not in text:
+        return "Note: Touch ID for sudo won't show inside tmux unless pam_reattach is set up."
+    return None
+
+
+# ------------------------------------------------------------- preview -----
+
+
+def show_preview(formulae, casks):
+    by = lambda s: [c for c in casks if c.state == s]
+    now, opened, held, term = by("now"), by("open"), by("held"), by("terminal")
+    say()
+    if formulae:
+        header("Formulae to upgrade (%d)" % len(formulae))
+        say("  " + ", ".join("%s %s" % (f["name"], dim(f["installed"] + "->" + f["current"]))
+                             for f in formulae))
+    if now:
+        header("Apps to upgrade now (%d)" % len(now))
+        for c in now:
+            say("  " + c.label())
+    if opened or term:
+        header("Held back because they're open (%d)" % (len(opened) + len(term)))
+        say(dim("  Downloaded ahead and updated as soon as you quit them."))
+        for c in opened + term:
+            say("  %s  %s" % (c.label(), yellow("(" + c.why + ")")))
+    if held:
+        header("Held back by you (%d)" % len(held))
+        say(dim("  Downloaded ahead; updated only when you press their key."))
+        for c in held:
+            say("  %s  %s" % (c.label(), dim("(" + c.why + ")")))
+    if not (formulae or casks):
+        say(green("Everything is up to date."))
+    say()
+
+
+def ask_line(prompt):
+    try:
+        return input(prompt)
+    except EOFError:
+        return "q"
+
+
+# ------------------------------------------------------------- actions -----
+
+
+def upgrade_cask(c):
+    code = brew_run(["upgrade", "--cask", "--greedy", c.token])
+    c.state = "done" if code == 0 else "failed"
+    if code == 0:
+        say(green("Updated %s to %s." % (c.name, c.current)) + "\a")
+    else:
+        say(red("Homebrew couldn't update %s (exit %d). It's left as it was." % (c.name, code)))
+    if c.relaunch:
+        reopen(c)
+    return code == 0
+
+
+def reopen(c):
+    locate_apps(c)  # the bundle may have been renamed by the update
+    target = c.app_paths[0] if c.app_paths else None
+    if target and os.path.isdir(target):
+        subprocess.call(["open", target])
+    elif c.bundle_ids:
+        subprocess.call(["open", "-b", c.bundle_ids[0]])
+    c.relaunch = False
+
+
+def quit_app(c):
+    """Ask the app to quit the normal way (like Cmd-Q)."""
+    targets = ['application id "%s"' % b for b in c.bundle_ids] or \
+              ['application "%s"' % p for p in c.app_paths]
+    ok = True
+    for t in targets:
+        try:
+            r = subprocess.run(["osascript", "-e", "tell %s to quit" % t],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                               universal_newlines=True, timeout=QUIT_WAIT_SECONDS)
+            ok = ok and r.returncode == 0
+        except subprocess.TimeoutExpired:
+            ok = False
+    return ok
+
+
+def force_update(c):
+    if c.state == "terminal":
+        say(yellow("%s is the terminal I'm running in, so I can't quit it from here. "
+                   "Quit it and run `brew upgrade --cask %s` from another terminal."
+                   % (c.name, c.token)))
+        return
+    if running_reason(c, take_snapshot()):
+        say("Quitting %s..." % c.name)
+        c.relaunch = True
+        quit_app(c)
+        deadline = time.time() + QUIT_WAIT_SECONDS
+        while time.time() < deadline and running_reason(c, take_snapshot()):
+            time.sleep(1)
+        if running_reason(c, take_snapshot()):
+            say(yellow("%s is still open (it may be asking you to save something). "
+                       "Quit it yourself and I'll update and reopen it right after." % c.name))
+            c.state = "open"
+            return
+    upgrade_cask(c)
+
+
+# ---------------------------------------------------------- watch loop -----
+
+
+class RawKeys(object):
+    """Single-key input without Enter. Restored around brew runs."""
+
+    def __init__(self):
+        self.fd = sys.stdin.fileno()
+        self.saved = termios.tcgetattr(self.fd)
+
+    def on(self):
+        tty.setcbreak(self.fd)
+
+    def off(self):
+        termios.tcsetattr(self.fd, termios.TCSADRAIN, self.saved)
+
+    def read(self, timeout):
+        r, _, _ = select.select([self.fd], [], [], timeout)
+        return os.read(self.fd, 1).decode(errors="ignore") if r else None
+
+
+def waiting(casks):
+    return [c for c in casks if c.state in ("open", "held", "terminal")]
+
+
+def show_waitlist(items):
+    say()
+    header("Waiting on %d app%s" % (len(items), "" if len(items) == 1 else "s"))
+    for k, c in zip(KEYS, items):
+        tag = yellow(c.why) if c.state != "held" else dim(c.why)
+        say("  [%s] %s  %s" % (bold(k), c.label(), tag))
+    say(dim("Open apps update by themselves when you quit them. Press a key to quit, "
+            "update and reopen one now, A for all of them, or q to stop watching."))
+
+
+def confirm(keys, prompt):
+    keys.off()
+    try:
+        ans = ask_line(prompt + " [y/N] ").strip().lower()
+    finally:
+        keys.on()
+    return ans in ("y", "yes")
+
+
+def watch(casks):
+    items = waiting(casks)
+    if not items:
+        return
+    keys = RawKeys()
+    keys.on()
+    try:
+        show_waitlist(items)
+        while True:
+            items = waiting(casks)
+            if not items:
+                say(green("\nAll caught up. Everything is updated."))
+                return
+            key = keys.read(POLL_SECONDS)
+            changed = False
+            if key == "q":
+                return
+            if key == "A":
+                if confirm(keys, "Quit, update and reopen all %d now?" % len(items)):
+                    keys.off()
+                    for c in items:
+                        force_update(c)
+                    keys.on()
+                changed = True
+            elif key and key in KEYS[:len(items)]:
+                c = items[KEYS.index(key)]
+                verb = "Quit, update and reopen" if c.state != "held" else "Update"
+                if confirm(keys, "%s %s now?" % (verb, c.name)):
+                    keys.off()
+                    force_update(c)
+                    keys.on()
+                changed = True
+            # quit detection for apps that were open
+            snap = take_snapshot()
+            for c in [c for c in items if c.state == "open"]:
+                if running_reason(c, snap):
+                    c.gone_polls = 0
+                    continue
+                c.gone_polls += 1
+                if c.gone_polls >= 2:  # still closed on a second look
+                    say("\n%s was quit, updating it now." % c.name)
+                    keys.off()
+                    upgrade_cask(c)
+                    keys.on()
+                    changed = True
+            if changed and waiting(casks):
+                show_waitlist(waiting(casks))
+    finally:
+        keys.off()
+        left = waiting(casks)
+        if left:
+            say("\nStill waiting: %s. Their downloads are cached, so the next run "
+                "will be quick." % ", ".join(c.name for c in left))
+
+
+# ---------------------------------------------------------------- main -----
+
+
+def parse_args(argv):
+    p = argparse.ArgumentParser(
+        prog="brew-safe-upgrade",
+        description="Upgrade Homebrew formulae and casks (--greedy) without closing "
+                    "the apps you have open. Open apps wait and update when you quit them.")
+    p.add_argument("-n", "--dry-run", action="store_true", help="show the preview and stop")
+    p.add_argument("-y", "--yes", action="store_true", help="skip the preview prompt")
+    p.add_argument("-x", "--exclude", action="append", metavar="NAME",
+                   help="hold back this cask for this run (repeat or comma-separate)")
+    p.add_argument("--hold", action="append", metavar="NAME",
+                   help="add to your saved hold list and exit")
+    p.add_argument("--unhold", action="append", metavar="NAME",
+                   help="remove from your saved hold list and exit")
+    p.add_argument("--holds", action="store_true", help="print your saved hold list and exit")
+    p.add_argument("--no-update", action="store_true", help="skip `brew update`")
+    p.add_argument("--no-fetch", action="store_true", help="don't download held-back apps ahead")
+    p.add_argument("--no-watch", action="store_true", help="don't wait for open apps to quit")
+    p.add_argument("--version", action="version", version="%(prog)s " + VERSION)
+    return p.parse_args(argv)
+
+
+def main(argv=None):
+    global BREW
+    args = parse_args(argv)
+
+    if args.holds or args.hold or args.unhold:
+        holds = read_holds()
+        for n in split_names(args.hold):
+            if n.lower() not in [h.lower() for h in holds]:
+                holds.append(n)
+        drop = set(n.lower() for n in split_names(args.unhold))
+        holds = [h for h in holds if h.lower() not in drop]
+        if args.hold or args.unhold:
+            write_holds(holds)
+        say("Hold list (%s):" % HOLDS_FILE)
+        say("\n".join("  " + h for h in holds) if holds else "  (empty)")
+        return 0
+
+    if sys.platform != "darwin":
+        say("This is made for macOS.")
+        return 1
+    BREW = find_brew()
+    if not BREW:
+        say("Couldn't find brew. Is Homebrew installed?")
+        return 1
+    interactive = sys.stdin.isatty() and termios is not None
+
+    if not args.no_update:
+        header("Updating Homebrew")
+        brew_run(["update"], after_update=False)
+
+    header("Checking what's outdated")
+    data = brew_json(["outdated", "--greedy", "--json=v2"])
+    if data is None:
+        say(red("Couldn't read `brew outdated`."))
+        return 1
+    formulae, casks = parse_outdated(data)
+    load_cask_info(casks)
+
+    holds = read_holds() + split_names(args.exclude)
+    excluded_formulae = [f for f in formulae if f["name"].lower() in
+                         set(h.lower() for h in holds)]
+    formulae = [f for f in formulae if f not in excluded_formulae]
+    classify(casks, holds, take_snapshot())
+
+    note = touch_id_note()
+    while True:
+        show_preview(formulae, casks)
+        if excluded_formulae:
+            say(dim("Skipping formulae on your hold list: " +
+                    ", ".join(f["name"] for f in excluded_formulae)))
+        if note:
+            say(dim(note))
+        if args.dry_run or not (formulae or casks):
+            return 0
+        if args.yes or not interactive:
+            break
+        ans = ask_line(bold("Enter to start") + ", type names to hold back too, or q to quit: ")
+        ans = ans.strip()
+        if ans.lower() in ("q", "quit"):
+            return 0
+        if not ans:
+            break
+        extra = split_names([ans])
+        holds += extra
+        excluded_formulae += [f for f in formulae if f["name"].lower() in
+                              set(e.lower() for e in extra)]
+        formulae = [f for f in formulae if f not in excluded_formulae]
+        classify(casks, holds, take_snapshot())
+
+    # Re-check right before starting, in case something was opened during the preview.
+    classify(casks, holds, take_snapshot())
+    now = [c for c in casks if c.state == "now"]
+
+    if interactive and any(c.needs_sudo for c in now):
+        say(dim("Some of these use an installer that needs your password. "
+                "Asking once now so the batch doesn't stop halfway."))
+        subprocess.call(["sudo", "-v"])
+
+    if formulae:
+        header("Upgrading formulae")
+        brew_run(["upgrade", "--formula"] +
+                 ([f["name"] for f in formulae] if excluded_formulae else []))
+    if now:
+        header("Upgrading apps that aren't open")
+        brew_run(["upgrade", "--cask", "--greedy"] + [c.token for c in now])
+        still = brew_json(["outdated", "--greedy", "--json=v2"]) or {}
+        left = set(c.get("name") for c in still.get("casks", []))
+        for c in now:
+            c.state = "failed" if (c.token in left and not c.is_latest) else "done"
+        failed = [c.name for c in now if c.state == "failed"]
+        if failed:
+            say(red("Didn't finish: " + ", ".join(failed) + ". See Homebrew's output above."))
+
+    later = waiting(casks)
+    if later and not args.no_fetch:
+        header("Downloading held-back apps ahead of time")
+        brew_run(["fetch", "--cask"] + [c.token for c in later])
+
+    if later and interactive and not args.no_watch:
+        watch(casks)
+    elif later:
+        say("\nHeld back: %s. Run me again after quitting them."
+            % ", ".join(c.name for c in later))
+    else:
+        say(green("\nAll done."))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        say("\nStopped.")
+        sys.exit(130)
