@@ -21,7 +21,7 @@ Then run `brew-safe-upgrade`, or `brew safe-upgrade`. `brew upgrade` keeps it cu
 4. Downloads the held-back apps with `brew fetch`, so updating them later is quick.
 5. Watches the waitlist:
    - when you quit an open app, it updates it by itself
-   - press an app's key to quit it, update it and reopen it now
+   - press an app's key to update it now; Homebrew quits it and reopens it, like a normal `brew upgrade`
    - press `A` to do that for all of them, or `q` to stop watching
 
 ## Flags
@@ -43,9 +43,9 @@ You can also hold things from the checklist, so these flags are mostly for scrip
 
 It reads each cask's app bundles from `brew info --json=v2`. An app counts as open when either of these is true:
 
-- a running process's executable lives inside the bundle (helpers count too)
+- the app's own program is running (its `CFBundleExecutable`). Background helpers inside the bundle, like 1Password's browser helper or a login item, don't count
 - for command-line casks such as Claude Code, one of the cask's commands is running (any session in any terminal counts)
-- macOS (`lsappinfo`) reports the app's bundle id, or one of the ids that Homebrew would quit during the upgrade, as running
+- macOS (`lsappinfo`) lists the app itself as running. Background-only entries are skipped, and the extra ids a cask asks Homebrew to quit only count for casks that install no app
 
 If the app is the terminal you're running the script in, it's held back, and you can update it from another terminal.
 
@@ -54,5 +54,4 @@ If the app is the terminal you're running the script in, it's held back, and you
 - During a run, it sets `HOMEBREW_NO_ASK` (it shows its own preview), `HOMEBREW_NO_AUTO_UPDATE` after its own update, and `HOMEBREW_NO_INSTALL_CLEANUP`, so cleanup doesn't remove the downloads it saved for later. Your next normal `brew` command cleans up as usual. Nothing is changed outside the run.
 - Pinned formulae are skipped, as `brew upgrade` already does.
 - Updates that need admin rights ask for your password when Homebrew gets to them. Touch ID works there if you turn it on for sudo. The script tells you how if it's off, and it never changes that file for you.
-- Command-line tools are never stopped for you. Close them and they update right after.
-- The force key quits the app the normal way, like ⌘Q. The first time, macOS may ask whether your terminal can control that app. If you'd rather not allow that, quit the app yourself, and it updates and reopens right after.
+- Command-line tools are never stopped for you. Close them and they update right after, or press their key: sessions already running keep the old version until you restart them.

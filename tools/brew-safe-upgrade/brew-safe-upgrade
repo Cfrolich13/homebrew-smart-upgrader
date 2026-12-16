@@ -23,7 +23,6 @@ import select
 import shutil
 import subprocess
 import sys
-import time
 
 try:
     import termios
@@ -32,9 +31,8 @@ except ImportError:  # not a Unix terminal
     termios = None
     tty = None
 
-VERSION = "1.1"
+VERSION = "1.2"
 POLL_SECONDS = 2.0
-QUIT_WAIT_SECONDS = 20
 CONFIG_DIR = os.path.join(
     os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
     "brew-safe-upgrade",
@@ -151,13 +149,13 @@ class Cask(object):
         self.app_names = []  # e.g. ["Vivaldi.app"]
         self.app_paths = []  # existing bundles on disk
         self.bundle_ids = []  # from the installed apps' Info.plist
+        self.main_execs = []  # each app's own executable, not its background helpers
         self.quit_ids = []  # bundle ids Homebrew itself would quit on upgrade
         self.binary_names = []  # command-line tools the cask links, e.g. ["claude"]
         self.caskroom = ""  # where Homebrew keeps this cask's files
         self.needs_sudo = False
         self.state = "now"  # now | open | held | terminal | done | failed
         self.why = ""
-        self.relaunch = False
         self.gone_polls = 0
 
     @property
@@ -250,18 +248,22 @@ def locate_apps(cask):
         for p in cands:
             if os.path.isdir(p) and p not in cask.app_paths:
                 cask.app_paths.append(p)
-                bid = read_bundle_id(p)
+                plist = read_plist(p)
+                bid = plist.get("CFBundleIdentifier")
                 if bid and bid not in cask.bundle_ids:
                     cask.bundle_ids.append(bid)
+                exe = plist.get("CFBundleExecutable")
+                if exe:
+                    cask.main_execs.append(os.path.join(p, "Contents", "MacOS", exe))
                 break
 
 
-def read_bundle_id(app_path):
+def read_plist(app_path):
     try:
         with open(os.path.join(app_path, "Contents", "Info.plist"), "rb") as fh:
-            return plistlib.load(fh).get("CFBundleIdentifier")
+            return plistlib.load(fh) or {}
     except Exception:
-        return None
+        return {}
 
 
 def load_cask_info(casks):
@@ -321,8 +323,15 @@ def parse_ps(text):
 
 
 def parse_lsappinfo(text):
-    ids = set(re.findall(r'bundleID="([^"]+)"', text))
-    paths = set(re.findall(r'bundle ?path="([^"]+)"', text, re.IGNORECASE))
+    """Bundle ids and bundle paths of running apps. Background-only apps (helpers,
+    agents) are skipped, so a helper that stays running doesn't make its app look open."""
+    ids, paths = set(), set()
+    for block in re.split(r"\n\s*\d+\) ", "\n" + text):
+        m_type = re.search(r'type="([^"]+)"', block)
+        if m_type and m_type.group(1).lower().startswith("background"):
+            continue
+        ids.update(re.findall(r'bundleID="([^"]+)"', block))
+        paths.update(p.rstrip("/") for p in re.findall(r'bundle ?path="([^"]+)"', block, re.IGNORECASE))
     return ids, paths
 
 
@@ -355,8 +364,20 @@ def _real(path):
 def proc_in_cask(cask, path):
     """Name of the cask's program this process path belongs to, or None."""
     for b in cask.app_paths:
-        if _inside(path, b) or _inside(path, os.path.realpath(b)):
-            return os.path.basename(b)[:-4] if b.endswith(".app") else os.path.basename(b)
+        name = os.path.basename(b)[:-4] if b.endswith(".app") else os.path.basename(b)
+        execs = [e for e in cask.main_execs if _inside(e, b)]
+        if execs:  # only the app itself counts, not helpers that run on their own
+            for e in execs:
+                for exe in (e, os.path.realpath(e)):
+                    if path == exe or path.startswith(exe + " "):
+                        return name
+        elif not b.endswith(".app"):  # a suite folder: anything inside it
+            if _inside(path, b) or _inside(path, os.path.realpath(b)):
+                return name
+        else:  # no Info.plist to go by: the bundle's own Contents/MacOS
+            for root in (b, os.path.realpath(b)):
+                if _inside(path, os.path.join(root, "Contents", "MacOS")):
+                    return name
     first = path.split(" ", 1)[0]
     links = [os.path.join(PREFIX, "bin", n) for n in cask.binary_names] if PREFIX else []
     if first in cask.binary_names or first in links:
@@ -374,14 +395,15 @@ def running_reason(cask, snap):
             return ("%s is open" if cask.app_paths else "%s is running") % name
     bundles = set(cask.app_paths) | set(os.path.realpath(p) for p in cask.app_paths)
     for b in bundles:
-        if any(_inside(p, b) for p in snap.bundle_paths):
+        if b.rstrip("/") in snap.bundle_paths:
             return "%s is open" % os.path.basename(b)[:-4] if b.endswith(".app") else "in use"
     for bid in cask.bundle_ids:
         if bid in snap.bundle_ids:
             return "%s is open" % cask.name
-    for bid in cask.quit_ids:
-        if bid in snap.bundle_ids:
-            return "%s is running" % bid
+    if not cask.app_paths:  # installer-only casks: the apps Homebrew would quit
+        for bid in cask.quit_ids:
+            if bid in snap.bundle_ids:
+                return "%s is running" % bid
     return None
 
 
@@ -656,60 +678,25 @@ def upgrade_cask(c):
         say(green("Updated %s to %s." % (c.name, c.current)) + "\a")
     else:
         say(red("Homebrew couldn't update %s (exit %d). It's left as it was." % (c.name, code)))
-    if c.relaunch:
-        reopen(c)
     return code == 0
 
 
-def reopen(c):
-    locate_apps(c)  # the bundle may have been renamed by the update
-    target = c.app_paths[0] if c.app_paths else None
-    if target and os.path.isdir(target):
-        subprocess.call(["open", target])
-    elif c.bundle_ids:
-        subprocess.call(["open", "-b", c.bundle_ids[0]])
-    c.relaunch = False
-
-
-def quit_app(c):
-    """Ask the app to quit the normal way (like Cmd-Q)."""
-    targets = ['application id "%s"' % b for b in c.bundle_ids] or \
-              ['application "%s"' % p for p in c.app_paths]
-    ok = True
-    for t in targets:
-        try:
-            r = subprocess.run(["osascript", "-e", "tell %s to quit" % t],
-                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                               universal_newlines=True, timeout=QUIT_WAIT_SECONDS)
-            ok = ok and r.returncode == 0
-        except subprocess.TimeoutExpired:
-            ok = False
-    return ok
-
-
 def force_update(c):
+    """Update now. Homebrew quits a running app first and reopens it afterwards."""
     if c.state == "terminal":
-        say(yellow("%s is the terminal I'm running in, so I can't quit it from here. "
-                   "Quit it and run `brew upgrade --cask %s` from another terminal."
-                   % (c.name, c.token)))
+        say(yellow("%s is running me, so I can't update it from here. Quit it and run "
+                   "`brew upgrade --cask %s` from another terminal." % (c.name, c.token)))
         return
-    if running_reason(c, take_snapshot()) and not (c.app_paths or c.bundle_ids):
-        say(yellow("%s is a command-line tool, so I won't stop it for you. Close it "
-                   "wherever it's running and I'll update it right after." % c.name))
-        return
-    if running_reason(c, take_snapshot()):
-        say("Quitting %s..." % c.name)
-        c.relaunch = True
-        quit_app(c)
-        deadline = time.time() + QUIT_WAIT_SECONDS
-        while time.time() < deadline and running_reason(c, take_snapshot()):
-            time.sleep(1)
-        if running_reason(c, take_snapshot()):
-            say(yellow("%s is still open (it may be asking you to save something). "
-                       "Quit it yourself and I'll update and reopen it right after." % c.name))
-            c.state = "open"
-            return
     upgrade_cask(c)
+
+
+def force_question(c):
+    if c.state == "held":
+        return "Update %s now?" % c.name
+    if c.app_paths or c.bundle_ids:
+        return "Update %s now? Homebrew will quit it and reopen it." % c.name
+    return ("Update %s now? Anything already running keeps the old version "
+            "until you restart it." % c.name)
 
 
 # ---------------------------------------------------------- watch loop -----
@@ -743,8 +730,8 @@ def show_waitlist(items):
     for k, c in zip(KEYS, items):
         tag = yellow(c.why) if c.state != "held" else dim(c.why)
         say("  [%s] %s  %s" % (bold(k), c.label(), tag))
-    say(dim("Open apps update by themselves when you quit them. Press a key to quit, "
-            "update and reopen one now, A for all of them, or q to stop watching."))
+    say(dim("Open apps update by themselves when you quit them. Press a key to update "
+            "one now (Homebrew quits and reopens it), A for all of them, or q to stop watching."))
 
 
 def confirm(keys, prompt):
@@ -774,7 +761,8 @@ def watch(casks):
             if key == "q":
                 return
             if key == "A":
-                if confirm(keys, "Quit, update and reopen all %d now?" % len(items)):
+                if confirm(keys, "Update all %d now? Homebrew will quit and reopen the "
+                                 "open ones." % len(items)):
                     keys.off()
                     for c in items:
                         force_update(c)
@@ -782,9 +770,7 @@ def watch(casks):
                 changed = True
             elif key and key in KEYS[:len(items)]:
                 c = items[KEYS.index(key)]
-                verb = "Quit, update and reopen" if c.state != "held" else "Update"
-                cli_running = c.state != "held" and not (c.app_paths or c.bundle_ids)
-                if cli_running or confirm(keys, "%s %s now?" % (verb, c.name)):
+                if confirm(keys, force_question(c)):
                     keys.off()
                     force_update(c)
                     keys.on()
