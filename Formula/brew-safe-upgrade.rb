@@ -2,8 +2,8 @@ class BrewSafeUpgrade < Formula
   desc "Upgrade Homebrew packages with --greedy without closing the apps you have open"
   homepage "https://github.com/Cfrolich13/homebrew-smart-upgrader/tree/main/tools/brew-safe-upgrade"
   url "https://github.com/Cfrolich13/homebrew-smart-upgrader.git",
-      revision: "37579b092e7212997bd42cd892c066a5f949888a"
-  version "1.1"
+      revision: "2960cf63e1a0fa66365fb2dbfd55256aed3446f1"
+  version "1.2"
 
   depends_on :macos
 
