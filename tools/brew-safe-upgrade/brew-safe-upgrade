@@ -32,7 +32,7 @@ except ImportError:  # not a Unix terminal
     termios = None
     tty = None
 
-VERSION = "1.0"
+VERSION = "1.1"
 POLL_SECONDS = 2.0
 QUIT_WAIT_SECONDS = 20
 CONFIG_DIR = os.path.join(
@@ -94,6 +94,9 @@ def find_brew():
 
 
 BREW = None
+PREFIX = ""  # brew --prefix
+CASKROOM = ""  # brew --caskroom
+_REAL = {}  # realpath cache for process paths
 
 
 def brew_env(after_update=True):
@@ -149,6 +152,8 @@ class Cask(object):
         self.app_paths = []  # existing bundles on disk
         self.bundle_ids = []  # from the installed apps' Info.plist
         self.quit_ids = []  # bundle ids Homebrew itself would quit on upgrade
+        self.binary_names = []  # command-line tools the cask links, e.g. ["claude"]
+        self.caskroom = ""  # where Homebrew keeps this cask's files
         self.needs_sudo = False
         self.state = "now"  # now | open | held | terminal | done | failed
         self.why = ""
@@ -207,6 +212,15 @@ def apply_cask_info(cask, info):
                         target = item["target"]
                 if src or target:
                     cask.app_names.append(target or os.path.basename(src.rstrip("/")))
+            elif key == "binary":
+                src, target = None, None
+                for item in _as_list(val):
+                    if isinstance(item, str) and src is None:
+                        src = item
+                    elif isinstance(item, dict) and item.get("target"):
+                        target = item["target"]
+                if src or target:
+                    cask.binary_names.append(os.path.basename((target or src).rstrip("/")))
             elif key in ("pkg", "installer"):
                 cask.needs_sudo = True
             elif key == "uninstall":
@@ -266,6 +280,8 @@ def load_cask_info(casks):
             for i in (d or {}).get("casks", []):
                 infos[t] = i
     for c in casks:
+        if CASKROOM:
+            c.caskroom = os.path.join(CASKROOM, c.token.split("/")[-1])
         info = infos.get(c.token) or infos.get(c.token.split("/")[-1])
         if info:
             apply_cask_info(c, info)
@@ -330,12 +346,35 @@ def _inside(path, bundle):
     return path == bundle or path.startswith(bundle.rstrip("/") + "/")
 
 
+def _real(path):
+    if path not in _REAL:
+        _REAL[path] = os.path.realpath(path) if path.startswith("/") and os.path.exists(path) else path
+    return _REAL[path]
+
+
+def proc_in_cask(cask, path):
+    """Name of the cask's program this process path belongs to, or None."""
+    for b in cask.app_paths:
+        if _inside(path, b) or _inside(path, os.path.realpath(b)):
+            return os.path.basename(b)[:-4] if b.endswith(".app") else os.path.basename(b)
+    first = path.split(" ", 1)[0]
+    links = [os.path.join(PREFIX, "bin", n) for n in cask.binary_names] if PREFIX else []
+    if first in cask.binary_names or first in links:
+        return os.path.basename(first)
+    if cask.caskroom and path.startswith("/") and _inside(_real(path), cask.caskroom):
+        return os.path.basename(path)
+    return None
+
+
 def running_reason(cask, snap):
     """Why this cask counts as open, or None if it is safe to upgrade."""
+    for _, _, p in snap.procs:
+        name = proc_in_cask(cask, p)
+        if name:
+            return ("%s is open" if cask.app_paths else "%s is running") % name
     bundles = set(cask.app_paths) | set(os.path.realpath(p) for p in cask.app_paths)
     for b in bundles:
-        if any(_inside(p, b) for _, _, p in snap.procs) or \
-                any(_inside(p, b) for p in snap.bundle_paths):
+        if any(_inside(p, b) for p in snap.bundle_paths):
             return "%s is open" % os.path.basename(b)[:-4] if b.endswith(".app") else "in use"
     for bid in cask.bundle_ids:
         if bid in snap.bundle_ids:
@@ -347,26 +386,25 @@ def running_reason(cask, snap):
 
 
 def is_my_terminal(cask, snap):
-    for path in snap.ancestors():
-        for b in cask.app_paths:
-            if _inside(path, b) or _inside(path, os.path.realpath(b)):
-                return True
-    return False
+    return any(proc_in_cask(cask, p) for p in snap.ancestors())
 
 
-def classify(casks, holds, snap):
+def classify(casks, holds, snap, saved=()):
     """Set each cask's state: now, open, held or terminal."""
     wanted = set(h.lower() for h in holds)
+    saved = set(h.lower() for h in saved)
     for c in casks:
         if c.state in ("done", "failed"):
             continue
         if c.token.lower() in wanted or c.token.split("/")[-1].lower() in wanted \
                 or c.name.lower() in wanted:
-            c.state, c.why = "held", "on your hold list"
+            names = {c.token.lower(), c.token.split("/")[-1].lower(), c.name.lower()}
+            c.state = "held"
+            c.why = "on your hold list" if names & saved else "held for this run"
             continue
         reason = running_reason(c, snap)
         if reason and is_my_terminal(c, snap):
-            c.state, c.why = "terminal", "this is the terminal you're running me in"
+            c.state, c.why = "terminal", "you're running me from it"
         elif reason:
             c.state, c.why = "open", reason
         else:
@@ -458,6 +496,156 @@ def ask_line(prompt):
         return "q"
 
 
+# -------------------------------------------------------------- picker -----
+
+
+def build_entries(formulae, casks, saved):
+    savedl = set(x.lower() for x in saved)
+    entries = []
+    if formulae:
+        entries.append({"kind": "header", "text": "Formulae"})
+    for f in formulae:
+        names = {f["name"].lower()}
+        hold = bool(names & savedl)
+        entries.append({"kind": "formula", "key": f["name"], "names": names, "label": f["name"],
+                        "old": f["installed"], "new": f["current"], "state": "now",
+                        "on": not hold, "saved": hold})
+    order = {"now": 0, "open": 1, "terminal": 1}
+    apps = sorted([c for c in casks if c.state in order], key=lambda c: order[c.state])
+    if apps:
+        entries.append({"kind": "header", "text": "Apps"})
+    for c in apps:
+        names = {c.token.lower(), c.token.split("/")[-1].lower(), c.name.lower()}
+        hold = bool(names & savedl)
+        entries.append({"kind": "cask", "key": c.token, "names": names, "label": c.name,
+                        "old": c.installed, "new": c.current, "state": c.state,
+                        "why": c.why, "on": not hold, "saved": hold})
+    return entries
+
+
+def entry_status(e):
+    if not e["on"]:
+        text = "held, downloaded ahead" if e["kind"] == "cask" else "skipped"
+    elif e["state"] == "terminal":
+        text = "waits, " + e["why"]
+    elif e["state"] == "open":
+        text = "waits until you quit it (%s)" % e["why"]
+    else:
+        text = "updates now"
+    if e["saved"]:
+        text += ", always held" if not e["on"] else ", this run only"
+    return text
+
+
+def apply_key(entries, cur, key):
+    """Update entries for one key. Returns (cur, action) with action None, 'start' or 'quit'."""
+    rows = [i for i, e in enumerate(entries) if e["kind"] != "header"]
+    e = entries[rows[cur]]
+    if key in ("up", "k"):
+        cur = max(0, cur - 1)
+    elif key in ("down", "j"):
+        cur = min(len(rows) - 1, cur + 1)
+    elif key == "pgup":
+        cur = max(0, cur - 10)
+    elif key == "pgdn":
+        cur = min(len(rows) - 1, cur + 10)
+    elif key == " ":
+        e["on"] = not e["on"]
+    elif key == "s":
+        e["saved"] = not e["saved"]
+        e["on"] = not e["saved"]
+    elif key == "a":
+        items = [entries[i] for i in rows]
+        turn_on = not all(x["on"] for x in items)
+        for x in items:
+            x["on"] = turn_on
+    elif key == "enter":
+        return cur, "start"
+    elif key == "q":
+        return cur, "quit"
+    return cur, None
+
+
+def pick(entries):
+    """Checklist in the terminal. Returns 'start', 'quit', or None if it can't draw."""
+    try:
+        import curses
+    except ImportError:
+        return None
+    os.environ.setdefault("ESCDELAY", "25")
+    keymap = {}
+
+    def run(scr):
+        keymap.update({curses.KEY_UP: "up", curses.KEY_DOWN: "down", curses.KEY_PPAGE: "pgup",
+                       curses.KEY_NPAGE: "pgdn", curses.KEY_ENTER: "enter", 10: "enter",
+                       13: "enter"})
+        try:
+            curses.curs_set(0)
+        except curses.error:
+            pass
+        scr.keypad(True)
+        rows = [i for i, e in enumerate(entries) if e["kind"] != "header"]
+        cur, top = 0, 0
+        while True:
+            h, w = scr.getmaxyx()
+            if h < 6 or w < 30:
+                return None
+            body = h - 3
+            idx = rows[cur]
+            first = idx - 1 if idx > 0 and entries[idx - 1]["kind"] == "header" else idx
+            if first < top:
+                top = first
+            if idx >= top + body:
+                top = idx - body + 1
+            scr.erase()
+            scr.addnstr(0, 0, "Checked items update. Uncheck anything you want to leave alone.",
+                        w - 1, curses.A_BOLD)
+            width = max([len(e["label"]) for e in entries if e["kind"] != "header"] + [4])
+            width = min(width, max(10, w // 3))
+            for row, i in enumerate(range(top, min(len(entries), top + body))):
+                e = entries[i]
+                if e["kind"] == "header":
+                    scr.addnstr(row + 1, 0, e["text"], w - 1, curses.A_BOLD | curses.A_UNDERLINE)
+                    continue
+                line = "%s %s  %s  %s" % ("[x]" if e["on"] else "[ ]", e["label"][:width].ljust(width),
+                                         ("%s -> %s" % (e["old"], e["new"])).ljust(19),
+                                         entry_status(e))
+                attr = curses.A_REVERSE if i == idx else (0 if e["on"] else curses.A_DIM)
+                scr.addnstr(row + 1, 0, line, w - 1, attr)
+            scr.addnstr(h - 1, 0, "space check/uncheck   s always hold   a all   enter start   q quit",
+                        w - 1, curses.A_DIM)
+            scr.refresh()
+            ch = scr.getch()
+            key = keymap.get(ch) or (chr(ch) if 0 <= ch < 256 else None)
+            if key is None:
+                continue
+            cur, action = apply_key(entries, cur, key)
+            if action:
+                return action
+
+    try:
+        return curses.wrapper(run)
+    except Exception:
+        return None
+
+
+def apply_picks(entries, saved):
+    """Turn checklist choices into this run's holds and the new saved hold list."""
+    run_holds = [e["key"] for e in entries if e["kind"] != "header" and not e["on"]]
+    new_saved = []
+    dropped = set()
+    for e in entries:
+        if e["kind"] != "header" and not e["saved"]:
+            dropped |= e["names"]
+    for x in saved:
+        if x.lower() not in dropped and x not in new_saved:
+            new_saved.append(x)
+    for e in entries:
+        if e["kind"] != "header" and e["saved"] and not (e["names"] & set(x.lower() for x in new_saved)):
+            new_saved.append(e["key"])
+    return run_holds, new_saved
+
+
 # ------------------------------------------------------------- actions -----
 
 
@@ -504,6 +692,10 @@ def force_update(c):
         say(yellow("%s is the terminal I'm running in, so I can't quit it from here. "
                    "Quit it and run `brew upgrade --cask %s` from another terminal."
                    % (c.name, c.token)))
+        return
+    if running_reason(c, take_snapshot()) and not (c.app_paths or c.bundle_ids):
+        say(yellow("%s is a command-line tool, so I won't stop it for you. Close it "
+                   "wherever it's running and I'll update it right after." % c.name))
         return
     if running_reason(c, take_snapshot()):
         say("Quitting %s..." % c.name)
@@ -591,7 +783,8 @@ def watch(casks):
             elif key and key in KEYS[:len(items)]:
                 c = items[KEYS.index(key)]
                 verb = "Quit, update and reopen" if c.state != "held" else "Update"
-                if confirm(keys, "%s %s now?" % (verb, c.name)):
+                cli_running = c.state != "held" and not (c.app_paths or c.bundle_ids)
+                if cli_running or confirm(keys, "%s %s now?" % (verb, c.name)):
                     keys.off()
                     force_update(c)
                     keys.on()
@@ -604,7 +797,7 @@ def watch(casks):
                     continue
                 c.gone_polls += 1
                 if c.gone_polls >= 2:  # still closed on a second look
-                    say("\n%s was quit, updating it now." % c.name)
+                    say("\n%s was closed, updating it now." % c.name)
                     keys.off()
                     upgrade_cask(c)
                     keys.on()
@@ -644,7 +837,7 @@ def parse_args(argv):
 
 
 def main(argv=None):
-    global BREW
+    global BREW, PREFIX, CASKROOM
     args = parse_args(argv)
 
     if args.holds or args.hold or args.unhold:
@@ -673,6 +866,11 @@ def main(argv=None):
         header("Updating Homebrew")
         brew_run(["update"], after_update=False)
 
+    PREFIX = subprocess.run([BREW, "--prefix"], stdout=subprocess.PIPE, universal_newlines=True,
+                            env=brew_env()).stdout.strip()
+    CASKROOM = subprocess.run([BREW, "--caskroom"], stdout=subprocess.PIPE,
+                              universal_newlines=True, env=brew_env()).stdout.strip()
+
     header("Checking what's outdated")
     data = brew_json(["outdated", "--greedy", "--json=v2"])
     if data is None:
@@ -681,45 +879,65 @@ def main(argv=None):
     formulae, casks = parse_outdated(data)
     load_cask_info(casks)
 
-    holds = read_holds() + split_names(args.exclude)
-    excluded_formulae = [f for f in formulae if f["name"].lower() in
-                         set(h.lower() for h in holds)]
-    formulae = [f for f in formulae if f not in excluded_formulae]
-    classify(casks, holds, take_snapshot())
-
+    saved = read_holds()
+    holds = saved + split_names(args.exclude)
     note = touch_id_note()
-    while True:
+
+    def split_formulae(hold_names):
+        held = set(h.lower() for h in hold_names)
+        return ([f for f in all_formulae if f["name"].lower() not in held],
+                [f for f in all_formulae if f["name"].lower() in held])
+
+    all_formulae = formulae
+    snap = take_snapshot()
+    use_picker = interactive and not args.yes and not args.dry_run and (formulae or casks)
+    picked = None
+    if use_picker:
+        classify(casks, [], snap)  # running state only; holds come from the checklist
+        entries = build_entries(formulae, casks, holds)
+        picked = pick(entries)
+        if picked == "quit":
+            return 0
+        if picked == "start":
+            holds, new_saved = apply_picks(entries, saved)
+            if new_saved != saved:
+                write_holds(new_saved)
+                saved = new_saved
+            formulae, excluded_formulae = split_formulae(holds)
+            classify(casks, holds, take_snapshot(), saved)
+
+    if picked is None:  # plain preview, with typed names as the fallback
+        formulae, excluded_formulae = split_formulae(holds)
+        classify(casks, holds, snap, saved)
+        while True:
+            show_preview(formulae, casks)
+            if excluded_formulae:
+                say(dim("Skipping formulae: " + ", ".join(f["name"] for f in excluded_formulae)))
+            if note:
+                say(dim(note))
+            if args.dry_run or not (formulae or casks):
+                return 0
+            if args.yes or not interactive:
+                break
+            ans = ask_line(bold("Enter to start") + ", type names to hold back too, or q to quit: ")
+            ans = ans.strip()
+            if ans.lower() in ("q", "quit"):
+                return 0
+            if not ans:
+                break
+            holds += split_names([ans])
+            formulae, excluded_formulae = split_formulae(holds)
+            classify(casks, holds, take_snapshot(), saved)
+    else:
         show_preview(formulae, casks)
         if excluded_formulae:
-            say(dim("Skipping formulae on your hold list: " +
-                    ", ".join(f["name"] for f in excluded_formulae)))
+            say(dim("Skipping formulae: " + ", ".join(f["name"] for f in excluded_formulae)))
         if note:
             say(dim(note))
-        if args.dry_run or not (formulae or casks):
-            return 0
-        if args.yes or not interactive:
-            break
-        ans = ask_line(bold("Enter to start") + ", type names to hold back too, or q to quit: ")
-        ans = ans.strip()
-        if ans.lower() in ("q", "quit"):
-            return 0
-        if not ans:
-            break
-        extra = split_names([ans])
-        holds += extra
-        excluded_formulae += [f for f in formulae if f["name"].lower() in
-                              set(e.lower() for e in extra)]
-        formulae = [f for f in formulae if f not in excluded_formulae]
-        classify(casks, holds, take_snapshot())
 
-    # Re-check right before starting, in case something was opened during the preview.
-    classify(casks, holds, take_snapshot())
+    # Re-check right before starting, in case something was opened in the meantime.
+    classify(casks, holds, take_snapshot(), saved)
     now = [c for c in casks if c.state == "now"]
-
-    if interactive and any(c.needs_sudo for c in now):
-        say(dim("Some of these use an installer that needs your password. "
-                "Asking once now so the batch doesn't stop halfway."))
-        subprocess.call(["sudo", "-v"])
 
     if formulae:
         header("Upgrading formulae")
